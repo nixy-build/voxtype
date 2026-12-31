@@ -696,6 +696,13 @@ impl StreamingSession {
         }
     }
 
+    /// Keep the whole transcript for [`Self::deliver_held`], for a session
+    /// that was stopped before anything was typed.
+    pub(crate) fn hold_all(&mut self) {
+        debug_assert_eq!(self.typed_chars, 0);
+        self.held = self.finalized_text.clone();
+    }
+
     /// Text committed silently after earlier text was typed, which is
     /// what a backend sent once a stop disowned the typing surface.
     #[cfg(test)]
