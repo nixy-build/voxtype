@@ -43,6 +43,7 @@ pub mod kwin_type;
 pub mod kwtype;
 #[cfg(target_os = "linux")]
 pub mod modifier_guard;
+mod nixy_wtype;
 #[cfg(target_os = "macos")]
 pub mod osascript;
 pub mod paste;
@@ -337,12 +338,13 @@ pub trait TextOutput: Send + Sync {
 /// Default driver order for type mode. New drivers (xdotool, kwtype) are opt-in
 /// through `driver_order` and never added here, so an upgrade does not
 /// change which driver types a user's text.
+///
+/// Nixy: this also replaces a `driver_order` with no typing driver in it. The
+/// other typing drivers have no guard, and would type the transcript that wtype
+/// just refused, line breaks as Enter included.
 #[cfg(not(target_os = "macos"))]
 const DEFAULT_DRIVER_ORDER: &[OutputDriver] = &[
     OutputDriver::Wtype,
-    OutputDriver::Eitype,
-    OutputDriver::Dotool,
-    OutputDriver::Ydotool,
     OutputDriver::Clipboard,
     OutputDriver::Xclip,
 ];
@@ -1267,9 +1269,6 @@ mod tests {
             DEFAULT_DRIVER_ORDER,
             &[
                 OutputDriver::Wtype,
-                OutputDriver::Eitype,
-                OutputDriver::Dotool,
-                OutputDriver::Ydotool,
                 OutputDriver::Clipboard,
                 OutputDriver::Xclip,
             ]
