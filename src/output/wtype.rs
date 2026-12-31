@@ -291,7 +291,7 @@ impl WtypeOutput {
     /// `ps`) and debug logs (#1306). Setting `LC_ALL=C.UTF-8` prevents `wtype`'s
     /// `mbstowcs()` stdin loop from silently truncating at the first non-ASCII
     /// UTF-8 byte when inherited locale variables are unset or `C`/`POSIX`.
-    async fn run_wtype_stdin(
+    pub(super) async fn run_wtype_stdin(
         &self,
         text: &str,
         with_typing_options: bool,

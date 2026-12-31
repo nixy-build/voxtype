@@ -4029,7 +4029,7 @@ For experimental clipboard-free Linux keyboard delivery, see
 matching device keymap and an exclusive `driver_order = ["uinput"]`.
 
 **Type:** Array of strings
-**Default:** `["wtype", "eitype", "dotool", "ydotool", "clipboard", "xclip"]`
+**Default:** `["wtype", "clipboard", "xclip"]`
 **Required:** No
 
 Custom order of output drivers to try when `mode = "type"`. Each driver is tried in sequence until one succeeds. This allows you to prefer specific drivers or exclude others entirely.
@@ -4052,7 +4052,7 @@ Custom order of output drivers to try when `mode = "type"`. Each driver is tried
 - `hyprland` - Hyprland's own shortcut dispatcher, through `hyprctl`. **Paste mode only, opt-in.** See [Hyprland-native paste](#hyprland-native-paste) below.
 
 **Default behavior (no driver_order set):**
-The default chain is: wtype → eitype → dotool → ydotool → clipboard → xclip
+The default chain is: wtype → clipboard → xclip. Nixy leaves out the other typing drivers, because they would type what its wtype driver refused.
 
 New drivers such as `xdotool`, `kwin-type`, `kwtype`, `fcitx5`, and `wl-ime-type` are opt-in and are never added to the default chain, so upgrading never changes which driver types your text.
 
@@ -4708,6 +4708,8 @@ shift_enter_newlines = true  # Use Shift+Enter for newlines
 - Web forms where Enter submits
 - Any application where Enter has special meaning
 
+**Nixy:** the wtype driver does not support this option, because wtype 0.5 can not press Shift+Enter safely next to typed text. It logs a warning, and a transcript with a line break is not typed. It is copied instead when `fallback_to_clipboard` is on, which is the default, or when `clipboard` comes later in `driver_order`.
+
 **Note:** This only affects the wtype output driver. When combined with `auto_submit = true`, the final Enter (to submit) is still sent as a regular Enter after all Shift+Enter line breaks.
 
 ### wtype_shift_prefix
@@ -4720,6 +4722,8 @@ shift_enter_newlines = true  # Use Shift+Enter for newlines
 Prefix wtype output with a Shift key press and release. This is a workaround for apps (notably Discord) that drop the first CJK character when wtype types text. The Shift press/release has no visible effect on the output but prevents the first character from being swallowed.
 
 On `wtype >= 0.5`, Voxtype skips the `-P Shift_L -p Shift_L` prefix automatically so it does not trigger the `atx/wtype#71` keycode mapping bug.
+
+**Nixy:** the wtype driver does not support this option with any version of wtype and logs a warning, for the same reason as [`shift_enter_newlines`](#shift_enter_newlines).
 
 Only affects the wtype output driver. Has no effect when using dotool, ydotool, or clipboard modes.
 

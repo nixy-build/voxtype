@@ -5,12 +5,12 @@
 //! Fallback chain for `mode = "type"`:
 //!
 //! Linux:
-//! 1. wtype - Wayland-native via virtual-keyboard protocol, best Unicode/CJK support, no daemon needed
-//! 2. eitype - Wayland via libei/EI protocol, works on GNOME/KDE (no virtual-keyboard support)
-//! 3. dotool - Works on X11/Wayland/TTY, supports keyboard layouts, no daemon needed
-//! 4. ydotool - Works on X11/Wayland/TTY, requires daemon
-//! 5. clipboard (wl-copy) - Wayland clipboard fallback
-//! 6. xclip - X11 clipboard fallback
+//! 1. wtype - Wayland virtual keyboard, behind Nixy's guard (`nixy_wtype`)
+//! 2. clipboard (wl-copy) - Wayland clipboard fallback
+//! 3. xclip - X11 clipboard fallback
+//!
+//! The other drivers type without that guard, so they run only when
+//! `driver_order` names them.
 //!
 //! macOS:
 //! 1. cgevent - Native CGEvent API for keyboard simulation (best performance)
@@ -44,6 +44,7 @@ pub mod kwtype;
 pub mod macos_paste;
 #[cfg(target_os = "linux")]
 pub mod modifier_guard;
+mod nixy_wtype;
 #[cfg(target_os = "macos")]
 pub mod osascript;
 pub mod paste;
@@ -339,12 +340,12 @@ pub trait TextOutput: Send + Sync {
 /// Default driver order for type mode. New drivers (xdotool, kwtype) are opt-in
 /// through `driver_order` and never added here, so an upgrade does not
 /// change which driver types a user's text.
+///
+/// Nixy: without Voxtype's other typing drivers. They have no guard, and would
+/// type the transcript that wtype just refused, line breaks as Enter included.
 #[cfg(not(target_os = "macos"))]
 const DEFAULT_DRIVER_ORDER: &[OutputDriver] = &[
     OutputDriver::Wtype,
-    OutputDriver::Eitype,
-    OutputDriver::Dotool,
-    OutputDriver::Ydotool,
     OutputDriver::Clipboard,
     OutputDriver::Xclip,
 ];
@@ -365,7 +366,7 @@ fn create_driver_output(
             #[cfg(not(target_os = "linux"))]
             unreachable!("uinput requires Linux");
         }
-        OutputDriver::Wtype => Box::new(wtype::WtypeOutput::new(
+        OutputDriver::Wtype => Box::new(nixy_wtype::GuardedWtype::new(
             config.auto_submit,
             config.append_text.clone(),
             config.type_delay_ms,
@@ -1204,14 +1205,7 @@ mod tests {
         };
         assert_eq!(
             chain_names(&config),
-            vec![
-                "wtype",
-                "eitype",
-                "dotool",
-                "ydotool",
-                "clipboard (wl-copy)",
-                "clipboard (xclip/xsel)",
-            ]
+            vec!["wtype", "clipboard (wl-copy)", "clipboard (xclip/xsel)"]
         );
     }
 
@@ -1392,9 +1386,6 @@ mod tests {
             DEFAULT_DRIVER_ORDER,
             &[
                 OutputDriver::Wtype,
-                OutputDriver::Eitype,
-                OutputDriver::Dotool,
-                OutputDriver::Ydotool,
                 OutputDriver::Clipboard,
                 OutputDriver::Xclip,
             ]
