@@ -20,6 +20,7 @@ use crate::model_manager::ModelManager;
 use crate::notification::{self, Lifetime};
 use crate::osd;
 use crate::output;
+use crate::output::nixy_live::{LiveTyping, Rest};
 use crate::output::post_process::PostProcessor;
 use crate::output::streaming::StreamingSession;
 use crate::output::TextOutput;
@@ -1528,6 +1529,10 @@ pub struct Daemon {
     streaming_dropped_samples: usize,
     /// When an idle live dictation stops, and the seconds last announced.
     idle_stop: Option<(tokio::time::Instant, u64)>,
+    /// Types the running live dictation (Nixy's policy).
+    live_typing: Option<LiveTyping>,
+    #[cfg(test)]
+    live_typing_test_desktop: Option<Arc<dyn output::nixy_live::Desktop>>,
     /// Complete capture retained for a streaming session. AudioCapture keeps
     /// this independently of the backend tap so a failed stream can fall back
     /// to ordinary batch transcription.
@@ -1932,6 +1937,9 @@ impl Daemon {
             streaming_keeps_recording: true,
             streaming_dropped_samples: 0,
             idle_stop: None,
+            live_typing: None,
+            #[cfg(test)]
+            live_typing_test_desktop: None,
             streaming_recovery_audio: Vec::new(),
             streaming_stop_deadline: None,
             streaming_recovery_file_output_path: None,
@@ -2861,6 +2869,11 @@ impl Daemon {
                     .unwrap_or_else(|| output::create_output_chain(&output_config));
                 #[cfg(not(test))]
                 let chain = output::create_output_chain(&output_config);
+                let chain = if file_output_path.is_none() {
+                    self.live_typing_chain(chain)
+                } else {
+                    chain
+                };
                 (file_output_path, Some(chain))
             };
 
@@ -3435,6 +3448,69 @@ impl Daemon {
         }
     }
 
+    /// A live dictation types through Nixy's policy instead of the chain's own
+    /// wtype. A chain without wtype, such as one that only copies, stays.
+    fn live_typing_chain(&mut self, chain: Vec<Box<dyn TextOutput>>) -> Vec<Box<dyn TextOutput>> {
+        if self.streaming_keeps_recording || !chain.iter().any(|output| output.name() == "wtype") {
+            return chain;
+        }
+        let output = &self.config.output;
+        let started = LiveTyping::start(output.effective_pre_type_delay_ms(), output.type_delay_ms);
+        #[cfg(test)]
+        let started = match self.live_typing_test_desktop.take() {
+            Some(desktop) => LiveTyping::on(desktop),
+            None => started,
+        };
+        let (live, output) = started;
+        self.live_typing = Some(live);
+        vec![output]
+    }
+
+    /// Tell the user when live text is held back, and stop the dictation when
+    /// it is for too long.
+    async fn watch_live_typing(
+        &mut self,
+        audio_capture: &mut Option<Box<dyn AudioCapture>>,
+        streaming_chain: &mut Option<Vec<Box<dyn TextOutput>>>,
+    ) {
+        let Some(live) = self.live_typing.as_ref() else {
+            return;
+        };
+        if let Some(reason) = live.notice() {
+            self.notify_live_dictation(
+                &format!("Waiting to type: {reason}. Your words are kept."),
+                Lifetime::Millis(4000),
+            )
+            .await;
+        } else if live.gave_up() && audio_capture.is_some() {
+            tracing::warn!("The text can not be typed, stopping the live dictation");
+            self.end_external_session(true).await;
+            self.request_streaming_stop(audio_capture, streaming_chain, true)
+                .await;
+        }
+    }
+
+    /// Type or copy what is left of a live dictation that ended.
+    async fn finish_live_typing(&mut self) -> Rest {
+        let Some(live) = self.live_typing.take() else {
+            return Rest::None;
+        };
+        let rest = live.finish().await;
+        let body = match &rest {
+            Rest::None => return rest,
+            Rest::Copied => {
+                "Stopped. The words that were not typed are on the clipboard.".to_string()
+            }
+            Rest::Lost(error) => {
+                tracing::error!("Could not copy the rest of a live dictation: {error}");
+                "Stopped. The last words were neither typed nor copied.".to_string()
+            }
+        };
+        self.notify_live_dictation(&body, Lifetime::Millis(8000))
+            .await;
+        rest
+    }
+
     async fn notify_live_dictation(&self, body: &str, lifetime: Lifetime) {
         send_notification_with_lifetime(
             "Live Dictation",
@@ -3666,10 +3742,17 @@ impl Daemon {
             // it. With the chain still attached, the text already went
             // through it, delivered or failed, and must not be sent again.
             if file_output_path.is_none() && streaming_chain.is_none() && !held.trim().is_empty() {
-                *streaming_session = None;
-                *streaming_chain = None;
-                self.deliver_buffered_streaming_text(state, held, samples);
-                return;
+                let live = self.live_typing.is_some() && disowned_chain.is_some();
+                if let Some(session) = streaming_session.as_mut().filter(|_| live) {
+                    // Batch output does not check for a locked screen or a
+                    // held Ctrl, so live text stays with live typing below.
+                    session.hold_all();
+                } else {
+                    *streaming_session = None;
+                    *streaming_chain = None;
+                    self.deliver_buffered_streaming_text(state, held, samples);
+                    return;
+                }
             }
         }
         // Return focus to the window the recording started in. Streaming
@@ -3686,6 +3769,7 @@ impl Daemon {
         // batch delivery above. Deepgram sends the segment spoken last only
         // in answer to the stop, so without this the end of a dictation
         // stopped by `voxtype record stop` would never be typed.
+        let mut untyped = Rest::None;
         if file_output_path.is_none() {
             self.restore_start_window().await;
             if let (Some(chain), Some(session)) =
@@ -3700,7 +3784,9 @@ impl Daemon {
                         Some((&self.text_processor, vocabulary)),
                         output.pre_output_command.as_deref(),
                         output.post_output_command.as_deref(),
-                        output.wait_for_modifier_release,
+                        // Live typing waits for held keys itself. This wait
+                        // would drop the text when it runs out.
+                        output.wait_for_modifier_release && self.live_typing.is_none(),
                         Duration::from_millis(output.modifier_release_timeout_ms),
                     )
                     .await
@@ -3708,6 +3794,7 @@ impl Daemon {
                     tracing::error!("Streaming held text delivery failed: {}", e);
                 }
             }
+            untyped = self.finish_live_typing().await;
             self.log_stop_to_delivery("typed at the cursor");
         }
         let failure_error = failure.as_ref().and_then(|err| err.clone());
@@ -3849,11 +3936,24 @@ impl Daemon {
             .as_ref()
             .and_then(|session| session.output_error())
             .map(str::to_owned);
-        let delivery = streaming_session
+        let mut delivery = streaming_session
             .as_ref()
             .and_then(|session| session.last_delivery())
             .cloned();
-        let post_outcome = if output_error.is_some() {
+        // The session only knows that live typing took the text over.
+        let output_error = match untyped {
+            Rest::Lost(error) => Some(error),
+            Rest::Copied => {
+                if let Some(delivery) = delivery.as_mut() {
+                    delivery.driver = "clipboard".to_string();
+                    delivery.fell_back = true;
+                }
+                output_error
+            }
+            Rest::None => output_error,
+        };
+        let output_failed = output_error.is_some();
+        let post_outcome = if output_failed {
             output::PostOutputOutcome::Error
         } else if streamed.is_empty() {
             output::PostOutputOutcome::Empty
@@ -3874,7 +3974,11 @@ impl Daemon {
                 }
             });
         }
-        self.publish_osd_text_outcome(&streamed);
+        if output_failed {
+            self.publish_osd_outcome(osd::session::OutcomeKind::OutputFailed, 0);
+        } else {
+            self.publish_osd_text_outcome(&streamed);
+        }
         *streaming_session = None;
         *streaming_chain = None;
 
@@ -4264,6 +4368,13 @@ impl Daemon {
         outcome: osd::session::OutcomeKind,
     ) {
         self.streaming_preview = None;
+        // First of all: not one more letter. What was typed stays, see
+        // NIXY_MAY_ERASE.
+        let live = self.live_typing.take();
+        let was_live = live.is_some();
+        if let Some(live) = live {
+            live.cancel().await;
+        }
         if let Some(handle) = streaming_handle.take() {
             let _ = handle.cancel.send(());
             handle.task.abort();
@@ -4281,7 +4392,7 @@ impl Daemon {
         self.streaming_stopped_at = None;
 
         self.restore_recording_media();
-        if let Some(chain) = streaming_chain.as_deref() {
+        if let Some(chain) = streaming_chain.as_deref().filter(|_| !was_live) {
             if let Some(session) = streaming_session.as_mut() {
                 if let Err(error) = session.rewind(chain).await {
                     tracing::warn!("Streaming rewind failed: {}", error);
@@ -9858,6 +9969,8 @@ impl Daemon {
                     if state.is_streaming() {
                         self.drop_streamed_audio(&mut audio_capture).await;
                         self.announce_idle_stop().await;
+                        self.watch_live_typing(&mut audio_capture, &mut streaming_chain)
+                            .await;
                     }
 
                     // Silence-based auto-stop for external-trigger
@@ -15757,6 +15870,173 @@ mod tests {
             assert!(s.state.is_idle());
             assert!(daemon.transcription_task.is_none());
             assert_eq!(outputs.delivered.all(), Vec::<String>::new());
+        }
+
+        /// A sentence-mode session that types through Nixy's policy, into
+        /// a desktop that is not there.
+        async fn live_session(
+            window: std::result::Result<&'static str, &'static str>,
+        ) -> (
+            Daemon,
+            Session,
+            Arc<output::nixy_live::tests::Fake>,
+            Outputs,
+        ) {
+            let outputs = Outputs::default();
+            let mut daemon = sentence_daemon(&outputs, None);
+            // The real chain, which has wtype in it.
+            daemon.history_test_streaming_chain = None;
+            let desktop = output::nixy_live::tests::Fake::new(window);
+            daemon.live_typing_test_desktop = Some(desktop.clone());
+            let session = Session::start(&mut daemon).await;
+            assert!(daemon.live_typing.is_some());
+            (daemon, session, desktop, outputs)
+        }
+
+        /// Wait for the typing task, which runs beside the test.
+        async fn until(what: &str, mut done: impl FnMut() -> bool) {
+            tokio::time::timeout(Duration::from_secs(30), async {
+                while !done() {
+                    tokio::time::sleep(Duration::from_millis(1)).await;
+                }
+            })
+            .await
+            .unwrap_or_else(|_| panic!("still waiting until {what}"));
+        }
+
+        /// The first sentence can arrive after the stop. The screen may be
+        /// locked by then, or a Ctrl of the next shortcut held.
+        #[tokio::test]
+        async fn a_first_sentence_after_the_stop_is_checked_too() {
+            if !in_scratch_runtime("a_first_sentence_after_the_stop_is_checked_too") {
+                return;
+            }
+            for (window, typed, copied) in [
+                (Ok("a"), "One.", None),
+                (Err("The screen is locked"), "", Some("One.")),
+                (Err("Ctrl or Alt is held"), "", Some("One.")),
+            ] {
+                let (mut daemon, mut s, desktop, outputs) = live_session(Ok("a")).await;
+                s.stop(&mut daemon).await;
+                desktop.focus(window);
+                s.event(&mut daemon, final_("One")).await;
+                s.event(&mut daemon, final_(".")).await;
+                s.end(&mut daemon).await;
+                assert_eq!(desktop.typed(), typed);
+                assert_eq!(desktop.copied(), Vec::from_iter(copied));
+                assert!(outputs.delivered.all().is_empty(), "went to batch output");
+            }
+        }
+
+        #[tokio::test]
+        async fn text_that_is_neither_typed_nor_copied_is_a_failed_output() {
+            if !in_scratch_runtime("text_that_is_neither_typed_nor_copied_is_a_failed_output") {
+                return;
+            }
+            for (clipboard, outcome) in [(true, "ok"), (false, "output_failed")] {
+                let (mut daemon, mut s, desktop, _) = live_session(Ok("a")).await;
+                daemon.state_file_path = Some(Config::runtime_dir().join("state"));
+                s.event(&mut daemon, final_("One")).await;
+                until("the first sentence is typed", || desktop.typed() == "One").await;
+                desktop.focus(Err("The screen is locked"));
+                if !clipboard {
+                    desktop.fail_copy();
+                }
+                s.event(&mut daemon, final_(". Two")).await;
+                s.end(&mut daemon).await;
+                let path = Config::runtime_dir().join(osd::session::OUTCOME_FILE);
+                let published: serde_json::Value =
+                    serde_json::from_str(&fs::read_to_string(path).unwrap()).unwrap();
+                assert_eq!(published["outcome"], outcome);
+            }
+        }
+
+        #[tokio::test]
+        async fn live_text_after_a_stop_is_typed_too() {
+            if !in_scratch_runtime("live_text_after_a_stop_is_typed_too") {
+                return;
+            }
+            let (mut daemon, mut s, desktop, outputs) = live_session(Ok("a")).await;
+            s.event(&mut daemon, final_("One")).await;
+            s.stop(&mut daemon).await;
+            s.event(&mut daemon, final_(". Two")).await;
+            s.event(&mut daemon, final_(".")).await;
+            s.end(&mut daemon).await;
+            assert_eq!(desktop.typed(), "One. Two.");
+            assert!(desktop.copied().is_empty());
+            assert!(outputs.delivered.all().is_empty());
+        }
+
+        /// An engine that fails has already handed over what it understood.
+        #[tokio::test]
+        async fn an_engine_error_copies_the_untyped_text_once() {
+            if !in_scratch_runtime("an_engine_error_copies_the_untyped_text_once") {
+                return;
+            }
+            let (mut daemon, mut s, desktop, outputs) =
+                live_session(Err("Ctrl or Alt is held")).await;
+            s.event(&mut daemon, final_("One")).await;
+            s.event(&mut daemon, final_(". Two")).await;
+            let error = crate::error::TranscribeError::InferenceFailed("planned".into());
+            s.event(&mut daemon, StreamingEvent::Error(error)).await;
+            assert!(s.state.is_idle());
+            assert_eq!(desktop.typed(), "");
+            assert_eq!(desktop.copied(), ["One. Two"]);
+            assert!(outputs.delivered.all().is_empty());
+            assert!(daemon.live_typing.is_none());
+        }
+
+        #[tokio::test]
+        async fn a_cancelled_live_dictation_erases_and_copies_nothing() {
+            if !in_scratch_runtime("a_cancelled_live_dictation_erases_and_copies_nothing") {
+                return;
+            }
+            let (mut daemon, mut s, desktop, outputs) = live_session(Ok("a")).await;
+            StreamingSession::take_test_backspaces();
+            s.event(&mut daemon, final_("One")).await;
+            until("the first sentence is typed", || desktop.typed() == "One").await;
+            desktop.focus(Err("The screen is locked"));
+            s.event(&mut daemon, final_(". Two")).await;
+            until("the second one is refused", || {
+                daemon.live_typing.as_ref().unwrap().is_waiting()
+            })
+            .await;
+            daemon
+                .teardown_streaming_to_idle(
+                    &mut s.state,
+                    &mut s.capture,
+                    &mut s.handle,
+                    &mut s.session,
+                    &mut s.chain,
+                    osd::session::OutcomeKind::Cancelled,
+                )
+                .await;
+            assert!(s.state.is_idle());
+            assert_eq!(desktop.typed(), "One");
+            assert!(desktop.copied().is_empty());
+            assert!(StreamingSession::take_test_backspaces().is_empty());
+            assert!(outputs.delivered.all().is_empty());
+        }
+
+        #[tokio::test]
+        async fn text_that_can_not_be_typed_stops_the_live_dictation() {
+            if !in_scratch_runtime("text_that_can_not_be_typed_stops_the_live_dictation") {
+                return;
+            }
+            let (mut daemon, mut s, desktop, outputs) = live_session(Ok("a")).await;
+            desktop.fail_piece(1);
+            s.event(&mut daemon, final_("One")).await;
+            until("typing fails", || {
+                daemon.live_typing.as_ref().unwrap().gave_up()
+            })
+            .await;
+            assert!(s.capture.is_some());
+            daemon.watch_live_typing(&mut s.capture, &mut s.chain).await;
+            assert!(s.capture.is_none(), "the microphone still runs");
+            s.event(&mut daemon, final_(". Two")).await;
+            s.end(&mut daemon).await;
+            assert_eq!(desktop.copied(), ["One. Two"]);
+            assert!(outputs.delivered.all().is_empty());
         }
 
         /// The engine asks for the stop; the daemon counts down, stops the
