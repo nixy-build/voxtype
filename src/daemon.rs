@@ -27,7 +27,7 @@ use crate::output::TextOutput;
 use crate::state::{ChunkResult, State};
 use crate::text::vocabulary::Vocabularies;
 use crate::text::TextProcessor;
-use crate::transcribe::{StreamHandle, StreamingEvent, Transcriber};
+use crate::transcribe::{IdleEvent, StreamHandle, StreamingEvent, Transcriber};
 use crate::window;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -121,6 +121,14 @@ async fn end_recording_notification(
     } else {
         notification::close_persistent().await;
     }
+}
+
+/// Whether to announce that a dictation stops in `left` seconds, when
+/// `announced` was the last number shown (`u64::MAX`: none yet). `replaces`: a
+/// new notification takes the place of the one before it. terminal-notifier
+/// would leave one more on the screen every second.
+fn idle_notice_due(left: u64, announced: u64, replaces: bool) -> bool {
+    left > 0 && left < announced && (replaces || announced == u64::MAX)
 }
 
 /// Time left before `max_duration` stops a recording, when it is close
@@ -1496,6 +1504,13 @@ pub struct Daemon {
     /// is emptied when the daemon goes idle, so it stays up while an
     /// `on_stop` transcript is post-processed and delivered.
     streaming_preview: Option<crate::output::preview::PreviewFile>,
+    /// The running streaming session keeps its whole recording (see
+    /// `StreamingTranscriber::keeps_recording`). Otherwise the samples are
+    /// dropped as they come, and only counted here.
+    streaming_keeps_recording: bool,
+    streaming_dropped_samples: usize,
+    /// When an idle live dictation stops, and the seconds last announced.
+    idle_stop: Option<(tokio::time::Instant, u64)>,
     /// Complete capture retained for a streaming session. AudioCapture keeps
     /// this independently of the backend tap so a failed stream can fall back
     /// to ordinary batch transcription.
@@ -1897,6 +1912,9 @@ impl Daemon {
             pinned_start_window: None,
             streaming_drain_pump: None,
             streaming_preview: None,
+            streaming_keeps_recording: true,
+            streaming_dropped_samples: 0,
+            idle_stop: None,
             streaming_recovery_audio: Vec::new(),
             streaming_stop_deadline: None,
             streaming_recovery_file_output_path: None,
@@ -2739,6 +2757,12 @@ impl Daemon {
         if !output::supports_streaming(&self.config.output) {
             return false;
         }
+        if let Some(section) = self.config.sentence_streaming() {
+            if section.profile.is_some() && section.profile != self.recording_profile {
+                return false;
+            }
+            self.load_sentence_transcriber().await;
+        }
         // Clone out of the field so the borrow doesn't overlap the
         // `&mut self` capture start below.
         let Some(transcriber) = self.transcriber_preloaded.clone() else {
@@ -2775,6 +2799,9 @@ impl Daemon {
 
         let streaming = transcriber.as_streaming().expect("checked above");
         let partials_are_final = streaming.partials_are_final();
+        self.streaming_keeps_recording = streaming.keeps_recording();
+        self.streaming_dropped_samples = 0;
+        self.idle_stop = None;
         let handle = match streaming.start_stream(samples_rx) {
             Ok(h) => h,
             Err(e) => {
@@ -3041,10 +3068,13 @@ impl Daemon {
         if let Some(mut capture) = audio_capture.take() {
             match capture.stop().await {
                 Ok(samples) => {
-                    self.history_note(|pending| pending.entry.audio_ms = samples.len() as u64 / 16);
+                    let recorded = self.streaming_dropped_samples + samples.len();
+                    self.history_note(|pending| pending.entry.audio_ms = recorded as u64 / 16);
                     // Kept for `end_streaming`, which recovers the dictation
                     // from it if the backend fails before typing anything.
-                    self.streaming_recovery_audio = samples;
+                    if self.streaming_keeps_recording {
+                        self.streaming_recovery_audio = samples;
+                    }
                 }
                 Err(error) => tracing::warn!("Streaming capture stop failed: {}", error),
             }
@@ -3322,6 +3352,29 @@ impl Daemon {
                     .await;
                 }
             }
+            Some(StreamingEvent::Idle(IdleEvent::Warning { left })) => {
+                let at = tokio::time::Instant::now() + left;
+                self.idle_stop = Some((at, u64::MAX));
+                self.announce_idle_stop().await;
+            }
+            Some(StreamingEvent::Idle(IdleEvent::Resumed)) => {
+                self.idle_stop = None;
+                self.notify_live_dictation("Listening...", Lifetime::Millis(1500))
+                    .await;
+            }
+            Some(StreamingEvent::Idle(IdleEvent::Stop)) => {
+                tracing::info!("Nothing dictated for a while, stopping the live dictation");
+                self.idle_stop = None;
+                self.history_note(|p| p.entry.ended_by = crate::history::EndedBy::Silence);
+                self.end_external_session(state.is_recording()).await;
+                self.request_streaming_stop(audio_capture, streaming_chain, true)
+                    .await;
+                self.notify_live_dictation(
+                    "Stopped: no speech for a while.",
+                    Lifetime::Millis(4000),
+                )
+                .await;
+            }
             Some(StreamingEvent::Error(err)) => {
                 self.end_streaming_with_error(
                     err,
@@ -3362,6 +3415,48 @@ impl Daemon {
             {
                 preview.update(&session.live_text());
             }
+        }
+    }
+
+    async fn notify_live_dictation(&self, body: &str, lifetime: Lifetime) {
+        send_notification_with_lifetime(
+            "Live Dictation",
+            body,
+            self.config.output.notification.show_engine_icon,
+            self.config.engine,
+            &self.config.output.notification.urgency,
+            lifetime,
+        )
+        .await;
+    }
+
+    /// Count down to an idle stop: one notification, replaced every second.
+    /// Where a notification can not be replaced, it is shown only once.
+    async fn announce_idle_stop(&mut self) {
+        let Some((at, announced)) = self.idle_stop else {
+            return;
+        };
+        let left = at.saturating_duration_since(tokio::time::Instant::now());
+        let left = left.as_secs_f32().ceil() as u64;
+        if !idle_notice_due(left, announced, cfg!(target_os = "linux")) {
+            return;
+        }
+        self.idle_stop = Some((at, left));
+        self.notify_live_dictation(
+            &format!("Stops in {left}s unless you say something."),
+            Lifetime::Millis(1500),
+        )
+        .await;
+    }
+
+    /// Drop the audio a session does not keep. Its engine gets its own copy;
+    /// the capture would hold the whole dictation in memory.
+    async fn drop_streamed_audio(&mut self, audio_capture: &mut Option<Box<dyn AudioCapture>>) {
+        if self.streaming_keeps_recording {
+            return;
+        }
+        if let Some(capture) = audio_capture.as_mut() {
+            self.streaming_dropped_samples += capture.get_samples().await.len();
         }
     }
 
@@ -3468,6 +3563,7 @@ impl Daemon {
         }
         self.stop_streaming_drain_pump();
         self.streaming_stop_deadline = None;
+        self.idle_stop = None;
         let samples = std::mem::take(&mut self.streaming_recovery_audio);
         let disowned_chain = self.disowned_streaming_chain.take();
 
@@ -3537,6 +3633,7 @@ impl Daemon {
             StreamingEndReason::Completed => None,
         };
         if typed_chars == 0 {
+            // Empty for a session that keeps no recording: it just ends.
             let recover = self.streaming_recovery_enabled()
                 && !samples.is_empty()
                 && (failure.is_some()
@@ -4161,6 +4258,7 @@ impl Daemon {
         }
         self.streaming_recovery_audio.clear();
         self.streaming_stop_deadline = None;
+        self.idle_stop = None;
         self.streaming_recovery_file_output_path = None;
         self.disowned_streaming_chain = None;
         // A cancelled session delivers nothing to time.
@@ -8300,7 +8398,14 @@ impl Daemon {
     ) -> std::result::Result<(), crate::error::TranscribeError> {
         match self.dispatch_engine() {
             crate::config::TranscriptionEngine::Whisper => {
-                if self.config.whisper.streaming {
+                if self.config.sentence_streaming().is_some() {
+                    // The manager serves whole recordings from the instance
+                    // that live dictation streams from.
+                    let transcriber: Arc<dyn Transcriber> =
+                        Arc::from(crate::transcribe::create_transcriber(&self.config)?);
+                    model_manager.adopt_primary(transcriber.clone());
+                    self.transcriber_preloaded = Some(transcriber);
+                } else if self.config.whisper.streaming {
                     // Streaming needs the transcriber in `transcriber_preloaded`
                     // so try_start_streaming can find it. The factory returns
                     // the sliding-window wrapper when `Config::streaming_enabled()`.
@@ -8335,6 +8440,38 @@ impl Daemon {
             }
         }
         Ok(())
+    }
+
+    /// Load the model of sentence mode when it is not loaded: it failed to at
+    /// startup, or the settings changed since. A failure is left for the batch
+    /// recording that takes over, which reports it.
+    async fn load_sentence_transcriber(&mut self) {
+        if self.transcriber_preloaded.is_some() || self.setup_loading() {
+            return;
+        }
+        let config = self.config.clone();
+        let loaded =
+            tokio::task::spawn_blocking(move || crate::transcribe::create_transcriber(&config));
+        match loaded.await {
+            Ok(Ok(transcriber)) => self.install_transcriber(Arc::from(transcriber)),
+            Ok(Err(e)) => tracing::warn!("Live dictation is unavailable: {e}"),
+            Err(e) => tracing::warn!("Live dictation is unavailable: {e}"),
+        }
+    }
+
+    /// Put a loaded transcriber where the active engine looks for it.
+    fn install_transcriber(&mut self, transcriber: Arc<dyn Transcriber>) {
+        let sentences = self.config.sentence_streaming().is_some();
+        let managed = self.config.engine == crate::config::TranscriptionEngine::Whisper
+            && (sentences || !self.config.whisper.streaming);
+        match self.model_manager.as_mut().filter(|_| managed) {
+            Some(manager) if sentences => {
+                manager.adopt_primary(transcriber.clone());
+                self.transcriber_preloaded = Some(transcriber);
+            }
+            Some(manager) => manager.adopt_primary(transcriber),
+            None => self.transcriber_preloaded = Some(transcriber),
+        }
     }
 
     /// Load the model at startup, and keep running when that fails.
@@ -9704,6 +9841,11 @@ impl Daemon {
                             *tasks_in_flight = tasks_in_flight.saturating_sub(completed.len());
                             chunk_results.extend(completed);
                         }
+                    }
+
+                    if state.is_streaming() {
+                        self.drop_streamed_audio(&mut audio_capture).await;
+                        self.announce_idle_stop().await;
                     }
 
                     // Silence-based auto-stop for external-trigger
@@ -14142,6 +14284,23 @@ mod tests {
     }
 
     #[test]
+    fn an_idle_stop_is_announced_once_where_notifications_would_stack() {
+        let shown = |replaces| {
+            let mut announced = u64::MAX;
+            let seconds = [10, 10, 9, 8, 7, 6, 5, 4, 3, 2, 1, 0];
+            Vec::from_iter(seconds.into_iter().filter(|left| {
+                let due = idle_notice_due(*left, announced, replaces);
+                if due {
+                    announced = *left;
+                }
+                due
+            }))
+        };
+        assert_eq!(shown(true), [10, 9, 8, 7, 6, 5, 4, 3, 2, 1]);
+        assert_eq!(shown(false), [10]);
+    }
+
+    #[test]
     fn cap_warning_comes_once_the_lead_is_reached() {
         let secs = Duration::from_secs;
         // 600s cap: warn from 30s left.
@@ -15498,6 +15657,134 @@ mod tests {
             s.end(&mut daemon).await;
             assert_eq!(outputs.delivered.all(), vec!["POST:late words".to_string()]);
             assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 0);
+        }
+
+        /// Sentence mode over a model that must not be asked for anything.
+        fn sentence_daemon(outputs: &Outputs, profile: Option<&str>) -> Daemon {
+            struct Unused;
+            impl Transcriber for Unused {
+                fn transcribe(&self, _samples: &[f32]) -> TranscriptionResult {
+                    panic!("no audio was given")
+                }
+            }
+            let mut config = config(false);
+            config.streaming = Some(crate::config::StreamingConfig {
+                sentence_mode: true,
+                profile: profile.map(str::to_string),
+                ..Default::default()
+            });
+            let sentences = crate::transcribe::sentence_config(
+                &config,
+                config.sentence_streaming().expect("sentence mode is on"),
+            );
+            let engine = crate::transcribe::SlidingWindowStreamingTranscriber::sentences(
+                Arc::new(Unused),
+                sentences,
+            );
+            daemon_with(config, outputs, Arc::new(engine))
+        }
+
+        /// `[streaming] profile`: only that profile's recordings are live.
+        #[tokio::test]
+        async fn only_the_live_profile_is_live() {
+            if !in_scratch_runtime("only_the_live_profile_is_live") {
+                return;
+            }
+            let outputs = Outputs::default();
+            let mut daemon = sentence_daemon(&outputs, Some("live"));
+            for other in [None, Some("notes".to_string())] {
+                daemon.recording_profile = other;
+                let mut state = State::Idle;
+                let started = daemon
+                    .try_start_streaming(
+                        &mut state, &mut None, &mut None, &mut None, &mut None, None, false,
+                    )
+                    .await;
+                assert!(!started && state.is_idle());
+            }
+            daemon.recording_profile = Some("live".to_string());
+            Session::start(&mut daemon).await;
+        }
+
+        /// A live dictation can last for hours: its audio is dropped as it
+        /// goes, and an engine failure ends it instead of transcribing the
+        /// recording again.
+        #[tokio::test]
+        async fn sentence_mode_keeps_no_audio_and_does_not_recover() {
+            if !in_scratch_runtime("sentence_mode_keeps_no_audio_and_does_not_recover") {
+                return;
+            }
+            struct Mic(Vec<f32>);
+            #[async_trait::async_trait]
+            impl AudioCapture for Mic {
+                async fn start(
+                    &mut self,
+                ) -> std::result::Result<
+                    tokio::sync::mpsc::Receiver<Vec<f32>>,
+                    crate::error::AudioError,
+                > {
+                    Ok(tokio::sync::mpsc::channel(1).1)
+                }
+                async fn stop(
+                    &mut self,
+                ) -> std::result::Result<Vec<f32>, crate::error::AudioError> {
+                    Ok(std::mem::take(&mut self.0))
+                }
+                async fn get_samples(&mut self) -> Vec<f32> {
+                    std::mem::take(&mut self.0)
+                }
+            }
+
+            let outputs = Outputs::default();
+            let mut daemon = sentence_daemon(&outputs, None);
+            daemon.history_test_capture = Some(Box::new(Mic(recovery_samples())));
+            let mut s = Session::start(&mut daemon).await;
+            assert!(!daemon.streaming_keeps_recording);
+
+            daemon.drop_streamed_audio(&mut s.capture).await;
+            assert_eq!(daemon.streaming_dropped_samples, recovery_samples().len());
+
+            // Speech that arrived since the last poll is not recovered either.
+            s.capture = Some(Box::new(Mic(recovery_samples())));
+            let error = crate::error::TranscribeError::InferenceFailed("planned".into());
+            s.event(&mut daemon, StreamingEvent::Error(error)).await;
+            assert!(s.state.is_idle());
+            assert!(daemon.transcription_task.is_none());
+            assert_eq!(outputs.delivered.all(), Vec::<String>::new());
+        }
+
+        /// The engine asks for the stop; the daemon counts down, stops the
+        /// microphone, and still types what the engine sends after that.
+        #[tokio::test]
+        async fn an_idle_live_dictation_stops() {
+            if !in_scratch_runtime("an_idle_live_dictation_stops") {
+                return;
+            }
+            let outputs = Outputs::default();
+            let mut daemon = sentence_daemon(&outputs, None);
+            let mut s = Session::start(&mut daemon).await;
+            let warning = || {
+                StreamingEvent::Idle(IdleEvent::Warning {
+                    left: Duration::from_millis(9_900),
+                })
+            };
+
+            s.event(&mut daemon, warning()).await;
+            assert_eq!(daemon.idle_stop.unwrap().1, 10);
+            s.event(&mut daemon, StreamingEvent::Idle(IdleEvent::Resumed))
+                .await;
+            assert!(daemon.idle_stop.is_none());
+            assert!(s.capture.is_some());
+
+            s.event(&mut daemon, final_("Hello")).await;
+            s.event(&mut daemon, warning()).await;
+            s.event(&mut daemon, StreamingEvent::Idle(IdleEvent::Stop))
+                .await;
+            assert!(daemon.idle_stop.is_none());
+            assert!(s.capture.is_none(), "the microphone still runs");
+            s.event(&mut daemon, final_(".")).await;
+            s.end(&mut daemon).await;
+            assert_eq!(outputs.live.all().concat(), "Hello.");
         }
 
         /// The startup warning that post-processing does not run while
