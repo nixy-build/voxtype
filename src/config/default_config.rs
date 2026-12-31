@@ -374,7 +374,7 @@ fallback_to_clipboard = true
 # streaming_final_pass = false
 
 # Custom driver order for type mode (optional)
-# Default order: wtype -> dotool -> ydotool -> clipboard
+# Default order: wtype -> clipboard -> xclip
 # Customize to prefer a specific driver or change the fallback order.
 # Available drivers: wtype, eitype, portal, dotool, xdotool, kwtype, kwin-type, ydotool, clipboard, xclip, fcitx5
 # fcitx5 (opt-in) commits text through the fcitx5 input method and the

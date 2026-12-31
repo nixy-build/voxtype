@@ -303,7 +303,15 @@ pub(crate) async fn show_config(config: &config::Config) -> anyhow::Result<()> {
                 .join(", ")
         );
     } else {
-        println!("  driver_order = (default: wtype -> dotool -> ydotool -> clipboard)");
+        // macOS has a chain of its own and does not read this setting.
+        let default = if !cfg!(target_os = "macos") {
+            "wtype -> clipboard -> xclip"
+        } else if config.output.fallback_to_clipboard {
+            "cgevent -> osascript -> pbcopy"
+        } else {
+            "cgevent -> osascript"
+        };
+        println!("  driver_order = (default: {default})");
     }
     println!("  type_delay_ms = {}", config.output.type_delay_ms);
     println!("  pre_type_delay_ms = {}", config.output.pre_type_delay_ms);

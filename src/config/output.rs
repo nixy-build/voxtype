@@ -62,7 +62,7 @@ pub struct OutputConfig {
     #[serde(default)]
     pub streaming_final_pass: bool,
 
-    /// Custom driver order for type mode (overrides default: wtype -> dotool -> ydotool -> clipboard)
+    /// Custom driver order for type mode (overrides default: wtype -> clipboard -> xclip)
     /// Specify which drivers to try and in what order.
     /// Example: ["ydotool", "wtype"] to prefer ydotool over wtype
     ///
