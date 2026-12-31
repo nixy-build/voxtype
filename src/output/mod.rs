@@ -44,6 +44,7 @@ pub mod kwtype;
 pub mod macos_paste;
 #[cfg(target_os = "linux")]
 pub mod modifier_guard;
+pub mod nixy_live;
 mod nixy_wtype;
 #[cfg(target_os = "macos")]
 pub mod osascript;
