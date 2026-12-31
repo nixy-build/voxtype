@@ -923,6 +923,12 @@ fn cursor_edit(typed: &str, wanted: &str) -> (usize, String) {
     (backspace, wanted.chars().skip(common).collect())
 }
 
+/// Nixy never sends BackSpace: the focus may have moved since the text was
+/// typed, and it would erase something else. Every caller already handles 0,
+/// "no backspace-capable backend". The unit tests below keep Voxtype's own
+/// bookkeeping covered, with nothing behind it.
+const NIXY_MAY_ERASE: bool = cfg!(test);
+
 /// Backspace `count` chars using the first available method.
 /// Returns the actual number of backspaces emitted. `type_delay_ms`
 /// paces the key events so the compositor doesn't coalesce them (see
@@ -932,6 +938,9 @@ async fn emit_backspaces_for_chain(
     count: usize,
     type_delay_ms: u32,
 ) -> Result<usize, OutputError> {
+    if !NIXY_MAY_ERASE {
+        return Ok(0);
+    }
     for output in chain {
         if let Some(result) = output.backspace(count).await {
             return result;
@@ -953,7 +962,7 @@ async fn emit_backspaces(count: usize, _type_delay_ms: u32) -> usize {
 
 #[cfg(not(test))]
 async fn emit_backspaces(count: usize, type_delay_ms: u32) -> usize {
-    if count == 0 {
+    if count == 0 || !NIXY_MAY_ERASE {
         return 0;
     }
     if try_wtype_backspaces(count, type_delay_ms).await {
